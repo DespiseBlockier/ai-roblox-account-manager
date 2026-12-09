@@ -116,7 +116,8 @@ impl RobloxApi {
             request = request.header(header::COOKIE, format!(".ROBLOSECURITY={c}"));
         }
         if method == Method::POST {
-            request = request.header(header::CONTENT_LENGTH, "0").body("");
+            // Roblox rejects a POST without a Content-Type with HTTP 415 (Unsupported Media Type).
+            request = request.header(header::CONTENT_TYPE, "application/json").body("{}");
         }
         if let Some(t) = csrf {
             request = request.header("X-CSRF-TOKEN", t);
