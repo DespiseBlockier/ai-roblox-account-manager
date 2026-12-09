@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ram-core"]
+members = ["crates/ram-core", "crates/ram-app"]
 
 [workspace.package]
 version = "2.0.0"
@@ -17,7 +17,7 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 thiserror = "2"
 regex = "1"
 url = "2"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 
 [profile.release]

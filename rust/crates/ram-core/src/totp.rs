@@ -102,9 +102,8 @@ pub fn recovery_hash(id: Uuid, code: &str) -> String {
 /// Mirrors `otpauth://` provisioning used by the setup QR code.
 pub fn provisioning_uri(secret: &str, account: &str) -> String {
     format!(
-        "otpauth://totp/{}:{}?secret={secret}&issuer={}&algorithm=SHA1&digits=6&period=30",
-        crate::target::escape_data("Roblox Account Manager"),
-        crate::target::escape_data(account),
+        "otpauth://totp/{}?secret={secret}&issuer={}&algorithm=SHA1&digits=6&period=30",
+        crate::target::escape_data(&format!("Roblox Account Manager:{account}")),
         crate::target::escape_data("Roblox Account Manager")
     )
 }
