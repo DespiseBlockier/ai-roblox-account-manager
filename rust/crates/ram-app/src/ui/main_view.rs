@@ -975,6 +975,11 @@ impl MainView {
                     .child(
                         h_flex()
                             .gap_2()
+                            .child(Button::new("gmail").label("Gmail").on_click(cx.listener(|this, _, _, cx| {
+                                if this.save_pending_notes(cx).is_ok() {
+                                    crate::ui::gmail::open(this.manager.downgrade(), this.selected.clone(), cx)
+                                }
+                            })))
                             .child(Button::new("settings").label("Settings").on_click(cx.listener(|this, _, _, cx| windows::settings(this.manager.downgrade(), cx))))
                             .child(Button::new("security").label("Vault security…").on_click(cx.listener(|this, _, _, cx| {
                                 if this.save_pending_notes(cx).is_ok() {

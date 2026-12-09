@@ -51,7 +51,10 @@ const DOCS: &[(&str, &str)] = &[
     ("ram.sleep(ms)", "Waits up to 5 minutes. Rejects when the run stops."),
     ("ram.signal", "AbortSignal that fires when the run stops. Pass it to fetch()."),
     ("ram.addAccount(password?)", "Saves the browser's current signed-in Roblox session to the vault, after the manager verifies it with Roblox. Resolves to {userId, username}."),
-    ("ram.email.*, ram.createAccount", "Not available in this version."),
+    ("ram.email.list()", "Connected Gmail mailboxes: {id, address, automaticLoginCodes}. No tokens or mail."),
+    ("ram.email.waitForCode({mailbox, username?, timeoutSeconds?})", "Waits for one fresh, authenticated Roblox email 2FA code for this account. Resolves to {code, receivedAt}."),
+    ("ram.email.linkAndVerify({mailbox, address?, displayEmail?, replaceExisting?})", "Sets the email on the saved Roblox account and opens the fresh verification link in a private browser. Resolves to {verified, address, username}."),
+    ("ram.createAccount", "Not available in this version."),
 ];
 
 impl CodeWindow {
@@ -220,7 +223,7 @@ impl CodeWindow {
     }
 
     fn render_docs(&self) -> impl IntoElement {
-        kit::panel().child(kit::heading("JAVASCRIPT API")).children(DOCS.iter().map(|(name, text)| h_flex().gap_3().child(div().w(px(220.)).text_sm().font_family("Consolas").child(*name)).child(div().flex_1().text_sm().text_color(c(theme::MUTED)).child(*text))))
+        kit::panel().child(kit::heading("JAVASCRIPT API")).children(DOCS.iter().map(|(name, text)| h_flex().gap_3().child(div().w(px(300.)).text_sm().font_family("Consolas").child(*name)).child(div().flex_1().text_sm().text_color(c(theme::MUTED)).child(*text))))
     }
 }
 

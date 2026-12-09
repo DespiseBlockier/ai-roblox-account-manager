@@ -5,6 +5,7 @@ pub mod bulk_edit;
 pub mod code;
 pub mod email;
 pub mod error;
+pub mod gmail;
 pub mod game_access;
 pub mod launch_options;
 pub mod login;

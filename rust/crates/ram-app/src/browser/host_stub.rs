@@ -26,6 +26,10 @@ impl Host {
     pub fn execute(&self, _script: &str) -> impl std::future::Future<Output = Result<String>> + use<> {
         async { Err(Error::user(UNSUPPORTED)) }
     }
+    pub fn add_script(&self, _script: &str) -> impl std::future::Future<Output = Result<String>> + use<> {
+        async { Err(Error::user(UNSUPPORTED)) }
+    }
+    pub fn remove_script(&self, _id: &str) {}
     pub fn read_session(&self) -> impl std::future::Future<Output = Result<String>> + use<> {
         async { Err(Error::MissingSession) }
     }

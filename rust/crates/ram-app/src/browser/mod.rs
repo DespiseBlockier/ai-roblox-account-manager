@@ -5,6 +5,7 @@
 #[cfg_attr(not(windows), path = "host_stub.rs")]
 mod host;
 mod code;
+mod email;
 
 pub use code::run_code;
 
@@ -124,6 +125,9 @@ pub struct BrowserView {
     checking: bool,
     login: LoginState,
     code_nav: Option<(Option<u64>, oneshot::Sender<bool>)>,
+    email: email::EmailLogin,
+    /// Private verification browser shown over the account page during ram.email.linkAndVerify.
+    overlay: Option<Rc<Host>>,
     pub code_running: bool,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     _tasks: Vec<Task<()>>,
@@ -176,6 +180,8 @@ impl BrowserView {
             checking: false,
             login: LoginState::default(),
             code_nav: None,
+            email: Default::default(),
+            overlay: None,
             code_running: false,
             bounds: Rc::new(Cell::new(None)),
             _tasks: vec![create, events],
@@ -202,9 +208,11 @@ impl BrowserView {
     }
 
     fn sync_bounds(&self, window: &Window) {
-        let (Some(host), Some(b)) = (&self.host, self.bounds.get()) else { return };
+        let Some(b) = self.bounds.get() else { return };
         let s = window.scale_factor();
-        host.set_bounds((b.origin.x.as_f32() * s) as i32, (b.origin.y.as_f32() * s) as i32, (b.size.width.as_f32() * s) as i32, (b.size.height.as_f32() * s) as i32);
+        for host in self.host.iter().chain(self.overlay.iter()) {
+            host.set_bounds((b.origin.x.as_f32() * s) as i32, (b.origin.y.as_f32() * s) as i32, (b.size.width.as_f32() * s) as i32, (b.size.height.as_f32() * s) as i32);
+        }
     }
 
     pub fn show_for_user(&mut self, window: &mut Window) {
@@ -229,6 +237,7 @@ impl BrowserView {
     }
 
     fn finish_login(&mut self, outcome: LoginOutcome) {
+        self.email.cancel();
         if let Some(done) = self.login.done.take() {
             let _ = done.send(outcome);
         }
@@ -363,6 +372,18 @@ impl BrowserView {
                     Ok(Some(name)) => {
                         window.set_window_title(&format!("Roblox · @{name} · Account browser"));
                         v.set_status(format!("Connected @{name}. You can close this browser and launch games from the manager."), cx);
+                        v.email.cancel();
+                        if let Some((connection, address)) = v.email.pending_binding.take() {
+                            let id = v.account_id;
+                            let bound = v.manager.update(cx, |m, cx| {
+                                let r = crate::gmail::bind(m, id, &connection, &address, true, false);
+                                cx.notify();
+                                r
+                            });
+                            if !matches!(bound, Ok(Ok(()))) {
+                                v.set_status("Signed in. The local email association could not be saved.", cx);
+                            }
+                        }
                         v.login.active = false;
                         v.login.credential = None;
                         v.login.last_cookie = None;
@@ -385,8 +406,19 @@ impl BrowserView {
             return;
         };
         self.finish_login(LoginOutcome::Stopped);
+        let observer_name = credential.as_ref().map(|c| c.username.clone());
         let task = cx.spawn_in(window, async move |this, cx| {
             let cleared = host.clear_session().await;
+            let saved_name = this
+                .read_with(cx, |v, cx| v.manager.read_with(cx, |m, _| m.state.account(v.account_id).filter(|a| a.user_id > 0).map(|a| a.username.clone())).ok().flatten())
+                .ok()
+                .flatten();
+            let _ = this.update(cx, |v, _| v.reset_email_login());
+            if cleared.is_ok() {
+                let name = observer_name.or(saved_name).unwrap_or_default();
+                // Without the observer, email codes stay manual; sign-in continues regardless.
+                let _ = email::install_observer(&this, &host, &name, cx).await;
+            }
             let _ = this.update_in(cx, |v, window, cx| {
                 if let Err(e) = cleared {
                     let _ = done.send(LoginOutcome::Stopped);
@@ -421,6 +453,7 @@ impl BrowserView {
                         return false;
                     }
                     v.autofill(window, cx);
+                    v.maybe_fill_email(window, cx);
                     v.connect(true, window, cx);
                     true
                 })
@@ -506,12 +539,12 @@ fn display_address(source: &str) -> String {
 impl Render for BrowserView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds = self.bounds.clone();
-        let host = self.host.clone();
+        let hosts: Vec<Rc<Host>> = self.host.iter().chain(self.overlay.iter()).cloned().collect();
         let surface = canvas(
             move |b, window, _| {
                 if bounds.get() != Some(b) {
                     bounds.set(Some(b));
-                    if let Some(host) = &host {
+                    for host in &hosts {
                         let s = window.scale_factor();
                         host.set_bounds((b.origin.x.as_f32() * s) as i32, (b.origin.y.as_f32() * s) as i32, (b.size.width.as_f32() * s) as i32, (b.size.height.as_f32() * s) as i32);
                     }

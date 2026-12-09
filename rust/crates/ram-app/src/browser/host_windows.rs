@@ -287,6 +287,26 @@ impl Host {
         }
     }
 
+    /// Runs `script` in every new top-level document (AddScriptToExecuteOnDocumentCreated).
+    pub fn add_script(&self, script: &str) -> impl std::future::Future<Output = Result<String>> + use<> {
+        let (tx, rx) = oneshot::channel();
+        let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |hr, id| {
+            let _ = tx.send(hr.map(|_| id));
+            Ok(())
+        }));
+        let started = unsafe { self.webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(script), &handler) };
+        async move {
+            started.map_err(com)?;
+            rx.await.map_err(|_| Error::Canceled)?.map_err(com)
+        }
+    }
+
+    pub fn remove_script(&self, id: &str) {
+        unsafe {
+            let _ = self.webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
+        }
+    }
+
     fn cookies(&self) -> Result<ICoreWebView2CookieManager> {
         unsafe { self.webview.cast::<ICoreWebView2_2>().and_then(|w| w.CookieManager()) }.map_err(com)
     }

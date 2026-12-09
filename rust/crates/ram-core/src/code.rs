@@ -1,9 +1,8 @@
 //! Browser code runner (BrowserCode.cs): the request validation, the `ram` object injected into
 //! the page, and parsing what the page reports back. The window and polling loop live in the app.
 //!
-//! This build provides `ram.status/done/stop/sleep/signal/account` and `ram.addAccount`.
-//! `ram.createAccount` and the CAPTCHA-provider helpers are not included; `ram.email` rejects until
-//! Gmail is connected in a later build.
+//! Provides `ram.status/done/stop/sleep/signal/account`, `ram.addAccount` and `ram.email`.
+//! `ram.createAccount` and the CAPTCHA-provider helpers are not included.
 
 use std::time::Duration;
 
@@ -36,6 +35,38 @@ pub fn examples() -> Vec<Example> {
             description: "Requires an already authenticated browser session. Omit the password to preserve an existing saved password. This does not create a Roblox account.",
             code: SAVE_CURRENT.into(),
             requires_account: false,
+            guest_only: false,
+            group: false,
+        },
+        Example {
+            name: "List connected Gmail",
+            description: "Lists connected mailbox addresses and IDs. Google tokens and inbox messages are never returned.",
+            code: "const mailboxes = await ram.email.list();\nram.status(mailboxes.length ? mailboxes.map(m => m.address).join(', ') : 'Connect Gmail first.');\n// Each mailbox has id, address, and automaticLoginCodes. No credentials.\nram.done();\n".into(),
+            requires_account: false,
+            guest_only: false,
+            group: false,
+        },
+        Example {
+            name: "Wait for Roblox email code",
+            description: "Trigger an email 2FA challenge first. Matches this account, an observed login, or a saved Gmail-associated account. Returns one fresh code without exposing other mail. Regular manager sign-in fills it automatically.",
+            code: "const mailbox = 'YOUR_GMAIL_ADDRESS'; // Connect it with the Gmail button.\nconst username = ram.account?.username || 'YOUR_ROBLOX_USERNAME';\nram.status('Waiting for a fresh Roblox email 2FA code…');\nconst result = await ram.email.waitForCode({mailbox, username, timeoutSeconds:120});\n// result.code is available for your own page code. Never log it.\nram.status('Received a matching fresh code. It has not been submitted by this script.');\n// Returning keeps the browser open. Manager sign-in uses native autofill instead.\n".into(),
+            requires_account: false,
+            guest_only: false,
+            group: false,
+        },
+        Example {
+            name: "Link and verify Gmail",
+            description: "Adds and verifies a connected Gmail address on this signed-in saved account. Stops before replacing a different existing address unless replaceExisting:true is explicitly supplied. Only Roblox's verified email status counts as success.",
+            code: "const mailbox = 'YOUR_GMAIL_ADDRESS';\ntry {\n  const result = await ram.email.linkAndVerify({mailbox, address:mailbox});\n  if (result.verified) { ram.status('Roblox confirmed email verification.'); ram.done(); }\n} catch (error) {\n  ram.status(error.message);\n  // Finish any remaining steps in the visible browser; Stop when finished.\n}\n".into(),
+            requires_account: true,
+            guest_only: false,
+            group: false,
+        },
+        Example {
+            name: "Link a forwarded email",
+            description: "Uses your custom-domain address on Roblox and reads verification mail from a separately connected Gmail inbox. Set up forwarding first. The original recipient and Roblox sender authentication must be preserved.",
+            code: "try {\n  const result = await ram.email.linkAndVerify({\n    mailbox: 'YOUR_GMAIL_ADDRESS', // Connected receiving inbox.\n    displayEmail: 'alt@example.com' // Address used on Roblox; forwards to that inbox.\n  });\n  ram.status(result.verified ? 'Roblox confirmed the forwarded email.' : 'Finish verification in the browser.');\n  if (result.verified) ram.done();\n} catch (error) {\n  ram.status(error.message); // Keep the verification browser open for any remaining steps.\n}\n".into(),
+            requires_account: true,
             guest_only: false,
             group: false,
         },
@@ -145,18 +176,25 @@ const RUNTIME_HEAD: &str = r#"(() => {
     accountPending.set(id, {resolve, reject}); accountOutbox.push({id, password:password ?? null});
   });
   const unavailable = what => () => Promise.reject(new Error(what));
+  const emailOutbox = [], emailPending = new Map();
+  let emailSequence = 0;
+  const requestEmail = (action, options = {}) => new Promise((resolve, reject) => {
+    if (abort.signal.aborted) { reject(new Error('Stopped')); return; }
+    if (emailPending.size) { reject(new Error('Wait for the current email operation to finish.')); return; }
+    if (!options || typeof options !== 'object' || JSON.stringify(options).length > 4096) { reject(new Error('Invalid email options.')); return; }
+    const copy = JSON.parse(JSON.stringify(options)); copy.id = ++emailSequence; copy.action = action;
+    emailPending.set(copy.id, {resolve, reject}); emailOutbox.push(copy);
+  });
   abort.signal.addEventListener('abort', () => {
     for (const call of accountPending.values()) call.reject(new Error('Stopped'));
     accountPending.clear(); accountOutbox.length = 0;
+    for (const call of emailPending.values()) call.reject(new Error('Stopped'));
+    emailPending.clear(); emailOutbox.length = 0;
   }, {once:true});
   const ram = Object.freeze({
     addAccount: requestAddAccount,
     createAccount: unavailable('Account creation is not available in this version. Sign up in the browser yourself, then call ram.addAccount().'),
-    email: Object.freeze({
-      list: unavailable('Gmail helpers are not available in this version yet.'),
-      waitForCode: unavailable('Gmail helpers are not available in this version yet.'),
-      linkAndVerify: unavailable('Gmail helpers are not available in this version yet.')
-    }),
+    email: Object.freeze({list: () => requestEmail('list'), waitForCode: options => requestEmail('waitForCode', options), linkAndVerify: options => requestEmail('linkAndVerify', options)}),
     account: identity === null ? null : Object.freeze(identity), signal: abort.signal,
     status: value => { if (phase === 'running' || phase === 'waiting') { message = text(value); hasStatus = true; } },
     done: () => { finish('done', 'Code requested completion.'); abort.abort(); },
@@ -169,7 +207,8 @@ const RUNTIME_HEAD: &str = r#"(() => {
     })
   });
   Object.defineProperty(window, key, {configurable:true, enumerable:false, value:Object.freeze({
-    snapshot: () => ({phase, message, accounts:accountOutbox.splice(0,1)}),
+    snapshot: () => ({phase, message, accounts:accountOutbox.splice(0,1), emails:emailOutbox.splice(0,1)}),
+    replyEmail: (id, result) => { const call = emailPending.get(id); if (call) { emailPending.delete(id); result.success ? call.resolve(result.value) : call.reject(new Error(result.error || 'Email operation failed.')); } },
     replyAccount: (id, result) => { const call = accountPending.get(id); if (call) { accountPending.delete(id); result.success ? call.resolve(result) : call.reject(new Error(result.error || 'Could not save the current account.')); } },
     stop: () => { abort.abort(); finish('stopped', 'Stopped'); }
   })});
@@ -205,6 +244,13 @@ pub fn read(run_key: &str) -> Result<String> {
 
 pub fn stop(run_key: &str) -> Result<String> {
     Ok(format!("(() => {{ const run = window[{}]; if (run) run.stop(); }})();", key(run_key)?))
+}
+
+pub fn reply_email(run_key: &str, id: i64, response: &Value) -> Result<String> {
+    if id < 1 {
+        return Err(Error::user("Invalid email request identifier."));
+    }
+    Ok(format!("window[{}]?.replyEmail({id},{});", key(run_key)?, response))
 }
 
 pub fn reply_account(run_key: &str, id: i64, response: &Value) -> Result<String> {
@@ -249,6 +295,7 @@ pub struct CodeState {
     pub phase: Phase,
     pub message: String,
     pub account: Option<AddAccountRequest>,
+    pub email: Option<crate::gmail::EmailRequest>,
 }
 
 /// Parses `snapshot()` as returned by ExecuteScript (JSON).
@@ -286,7 +333,21 @@ pub fn parse(json: &str) -> Result<CodeState> {
             account = Some(call);
         }
     }
-    Ok(CodeState { phase, message, account })
+    let mut email = None;
+    if let Some(list) = root.remove("emails") {
+        if list.to_string().len() > 4096 {
+            return Err(Error::user("Only one email operation can run at a time."));
+        }
+        let mut list: Vec<crate::gmail::EmailRequest> = serde_json::from_value(list).map_err(|_| invalid())?;
+        if list.len() > 1 {
+            return Err(Error::user("Only one email operation can run at a time."));
+        }
+        if let Some(mut call) = list.pop() {
+            call.validate()?;
+            email = Some(call);
+        }
+    }
+    Ok(CodeState { phase, message, account, email })
 }
 
 #[cfg(test)]

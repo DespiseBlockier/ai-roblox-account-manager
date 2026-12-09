@@ -49,6 +49,8 @@ pub struct Manager {
     pub code_stop: Option<std::rc::Rc<std::cell::Cell<bool>>>,
     pub closing: bool,
     pub status: SharedString,
+    pub gmail_http: reqwest::Client,
+    pub gmail_tokens: std::collections::HashMap<Uuid, ram_core::gmail::GoogleTokens>,
 }
 
 impl Manager {
@@ -73,6 +75,8 @@ impl Manager {
             code_stop: None,
             closing: false,
             status: "Ready. Add an account to begin.".into(),
+            gmail_http: ram_core::gmail::http_client(),
+            gmail_tokens: Default::default(),
         };
         if removed > 0 {
             manager.status = match manager.save() {
@@ -167,6 +171,7 @@ impl Manager {
         self.browsers.close_all(cx);
         self.player.remove();
         self.multi = None;
+        self.gmail_tokens.clear();
         self.vault.lock();
     }
 

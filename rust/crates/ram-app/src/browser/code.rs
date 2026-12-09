@@ -11,13 +11,14 @@ use futures::channel::oneshot;
 use futures::future::{select, Either};
 use gpui_kit::*;
 use ram_core::code::{self, AddAccountRequest, CodeRequest, Outcome, Phase};
+use ram_core::gmail::{self as gm, EmailInfo, EmailRequest, MailPurpose};
 use ram_core::{login, status, target, Error, Result};
 use serde_json::json;
 use uuid::Uuid;
 
 use super::{BrowserView, Host, HOME};
 use crate::manager::Manager;
-use crate::rt;
+use crate::{gmail, rt};
 
 const STOPPED: &str = "Browser closed or Stop requested. Remaining accounts were not run.";
 const TIMED_OUT: &str = "The account timed out. The queue stopped without marking it completed.";
@@ -46,6 +47,7 @@ struct Run<'a> {
     progress: &'a dyn Fn(String, &mut AsyncApp),
     last: String,
     key: Option<String>,
+    started: chrono::DateTime<chrono::Utc>,
 }
 
 impl Run<'_> {
@@ -193,9 +195,158 @@ impl Run<'_> {
         }
     }
 
+    fn stopped(&self) -> bool {
+        self.stop.get() || Instant::now() >= self.deadline
+    }
+
+    /// `ram.email.*` (AccountBrowser.Code Email).
+    async fn email(&mut self, mut call: EmailRequest, cx: &mut AsyncApp) -> std::result::Result<serde_json::Value, Halt> {
+        let result: std::result::Result<serde_json::Value, Halt> = async {
+            call.validate()?;
+            if call.action == "list" {
+                return Ok(self.manager.read_with(cx, |m, _| gmail::list(m)).map_err(|_| Halt::Stopped)?);
+            }
+            let connection = self.manager.read_with(cx, |m, _| gmail::resolve(m, &call.mailbox)).map_err(|_| Halt::Stopped)??;
+            let recipient = gmail::recipient(&connection, &call.address)?;
+            if call.action == "waitForCode" {
+                let key = self.view.read_with(cx, |v, _| v.email.key.clone()).map_err(|_| Halt::Stopped)?;
+                let prompt = super::email::prompt(&self.host, &key).await.unwrap_or_default();
+                let saved = self.account.and_then(|id| self.manager.read_with(cx, |m, _| m.state.account(id).map(|a| a.username.clone())).ok().flatten());
+                let expected = saved.clone().unwrap_or_else(|| prompt.username.clone());
+                let username = if call.username.is_empty() { expected.clone() } else { call.username.clone() };
+                let known = self.manager.read_with(cx, |m, _| gmail::known_login(m, connection.id, &username, &recipient)).unwrap_or(false);
+                if username.is_empty() || (!expected.is_empty() && !expected.eq_ignore_ascii_case(&username)) || (saved.is_none() && expected.is_empty() && !known) {
+                    return Err(Error::user("Email codes must match this account, its observed login, or a saved Gmail-associated account.").into());
+                }
+                let mail = gmail::wait(&self.manager, &connection, &username, &recipient, MailPurpose::LoginCode, self.started, Duration::from_secs(call.timeout_seconds as u64), &|| self.stopped(), cx).await;
+                self.check(cx)?;
+                let mail = mail?;
+                self.manager.update(cx, |m, _| gmail::consume(m, &connection, &mail)).map_err(|_| Halt::Stopped)??;
+                return Ok(json!({"code": mail.value, "receivedAt": mail.received.to_rfc3339()}));
+            }
+            let cookie = self.session(cx).await?;
+            let api = self.api(cx).await?;
+            let c = cookie.clone();
+            let identity = self.within(rt::run(async move { api.identity(&c).await }), Duration::from_secs(60), "Roblox did not respond.", cx).await?;
+            if (self.account.is_some() && identity.id != self.user_id) || self.session(cx).await? != cookie {
+                return Err(Error::user("This browser does not match the account being linked.").into());
+            }
+            let verified = self.link_and_verify(&connection, &recipient, &identity, cookie, call.replace_existing, cx).await?;
+            Ok(json!({"verified": verified, "address": recipient, "username": identity.name}))
+        }
+        .await;
+        match result {
+            Ok(value) => Ok(json!({"success": true, "value": value})),
+            Err(Halt::Failed(Error::Canceled)) => Err(Halt::Stopped),
+            Err(Halt::Failed(e)) => Ok(json!({"success": false, "error": e.friendly()})),
+            Err(other) => Err(other),
+        }
+    }
+
+    async fn email_info(&self, cookie: &str, cx: &mut AsyncApp) -> std::result::Result<EmailInfo, Halt> {
+        let api = self.api(cx).await?;
+        let c = cookie.to_string();
+        let raw = self.within(rt::run(async move { api.email_info(&c).await }), Duration::from_secs(60), "Roblox did not respond.", cx).await?;
+        Ok(EmailInfo::parse(&raw)?)
+    }
+
+    /// VerifyEmailInBrowser: sets (or re-sends) the Roblox email, then opens the matching fresh
+    /// verification link in a private overlay browser and waits for Roblox to report it verified.
+    async fn link_and_verify(&mut self, connection: &ram_core::models::GmailConnection, recipient: &str, identity: &ram_core::models::RobloxIdentity, cookie: String, replace_existing: bool, cx: &mut AsyncApp) -> std::result::Result<bool, Halt> {
+        let (saved, password) = self
+            .manager
+            .read_with(cx, |m, _| gmail::saved_account(m, identity).map(|id| (id, m.state.account(id).map(|a| a.saved_password.clone()).unwrap_or_default())))
+            .map_err(|_| Halt::Stopped)??;
+        let bind = |verified: bool, this: &Self, cx: &mut AsyncApp| -> std::result::Result<(), Halt> {
+            this.manager
+                .update(cx, |m, cx| {
+                    let r = gmail::bind(m, saved, connection, recipient, true, verified);
+                    cx.notify();
+                    r
+                })
+                .map_err(|_| Halt::Stopped)??;
+            Ok(())
+        };
+        let mut current = self.email_info(&cookie, cx).await?;
+        let was_verified = current.verified;
+        if current.exactly_matches(recipient) && current.verified {
+            bind(true, self, cx)?;
+            return Ok(true);
+        }
+        let same = current.could_match(recipient);
+        if !current.address.is_empty() && !same && !replace_existing {
+            return Err(Error::user("This Roblox account already has a different email. Use replaceExisting:true only if you intend to replace it.").into());
+        }
+        if current.masked && current.verified && same && !replace_existing {
+            return Err(Error::user("Roblox reports an already verified email but hides its full address. The manager cannot confirm an exact match. Use the Gmail window to associate it locally without changing the Roblox email.").into());
+        }
+        self.check(cx)?;
+        let overlay = super::email::open_overlay(&self.view, cookie.clone(), cx).await?;
+        overlay.navigate("https://www.roblox.com/my/account#!/info");
+        let started = chrono::Utc::now();
+        self.report(&format!("Linking the Roblox email address to @{}…", identity.name), cx);
+        let api = self.api(cx).await?;
+        let (c, r) = (cookie.clone(), recipient.to_string());
+        self.within(
+            rt::run(async move {
+                if same {
+                    api.resend_email_verification(&c).await
+                } else {
+                    api.set_email(&c, &r, &password).await
+                }
+            }),
+            Duration::from_secs(60),
+            "Roblox did not respond.",
+            cx,
+        )
+        .await?;
+        bind(false, self, cx)?;
+        overlay.navigate("https://www.roblox.com/my/account#!/info");
+        self.report(&format!("Waiting for a fresh Roblox verification email for @{}…", identity.name), cx);
+        let (mut navigated, mut confirmation) = (false, false);
+        let until = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < until {
+            self.check(cx)?;
+            let session = self.within(overlay.read_session(), Duration::from_secs(15), "The verification browser stopped responding.", cx).await;
+            if session.ok().as_deref() != Some(cookie.as_str()) {
+                return Err(Error::user("The verification browser session changed. The account is saved; check email verification in Roblox.").into());
+            }
+            current = self.email_info(&cookie, cx).await?;
+            // A masked address alone cannot prove which full address Roblox verified.
+            if current.verified && (current.exactly_matches(recipient) || (current.masked && current.could_match(recipient) && !was_verified && navigated)) {
+                bind(true, self, cx)?;
+                self.report(&format!("Roblox confirmed the email is verified for @{}.", identity.name), cx);
+                return Ok(true);
+            }
+            if !navigated {
+                if let Ok(mail) = gmail::find(&self.manager, connection, &identity.name, recipient, MailPurpose::VerifyEmail, started, cx).await? {
+                    self.manager.update(cx, |m, _| gmail::consume(m, connection, &mail)).map_err(|_| Halt::Stopped)??;
+                    if !gm::is_verification_url(&mail.value) {
+                        return Err(Error::user("The verification link is unsupported. Complete verification manually.").into());
+                    }
+                    overlay.navigate(&mail.value);
+                    navigated = true;
+                    self.report("Opened Roblox's email verification page. Waiting for Roblox to confirm verification…", cx);
+                }
+            }
+            if navigated && !confirmation {
+                confirmation = true;
+                let result = self.within(overlay.execute(gm::scripts::CONFIRM_VERIFICATION), Duration::from_secs(5), "The verification browser stopped responding.", cx).await;
+                // Proven no click: try again. An uncertain result is never replayed.
+                if matches!(result.as_ref().map(String::as_str), Ok("false")) {
+                    confirmation = false;
+                }
+            }
+            self.sleep(Duration::from_secs(5), cx).await?;
+        }
+        Err(Error::user("The account is saved, but the manager could not confirm the requested email. Check the verification browser before trying email setup again.").into())
+    }
+
     async fn run(&mut self, request: &CodeRequest, cx: &mut AsyncApp) -> std::result::Result<(Outcome, String), Halt> {
         let guest = self.account.is_none();
         self.report("Loading the requested Roblox page…", cx);
+        let observed = self.account.and_then(|id| self.manager.read_with(cx, |m, _| m.state.account(id).map(|a| a.username.clone())).ok().flatten()).unwrap_or_default();
+        super::email::install_observer(&self.view, &self.host, &observed, cx).await?;
         self.load(&request.url, cx).await?;
         if !guest {
             self.report("Verifying the selected account before running code…", cx);
@@ -212,6 +363,7 @@ impl Run<'_> {
         }
         let mut next_membership_check = Instant::now();
         let mut account_ids = std::collections::HashSet::new();
+        let mut email_ids = std::collections::HashSet::new();
         loop {
             self.check(cx)?;
             let source = self.host.source();
@@ -226,6 +378,14 @@ impl Run<'_> {
                 }
                 let reply = self.add_account(call, cx).await?;
                 let _ = self.host.execute(&code::reply_account(&key, call.id, &reply)?).await;
+            }
+            if let Some(call) = state.email {
+                if !email_ids.insert(call.id) {
+                    return Err(Error::user("Await each email operation before starting another.").into());
+                }
+                let id = call.id;
+                let reply = self.email(call, cx).await?;
+                let _ = self.host.execute(&code::reply_email(&key, id, &reply)?).await;
             }
             if state.phase != Phase::Done || request.confirm_group.is_none() {
                 self.report(&state.message, cx);
@@ -285,7 +445,7 @@ pub async fn run_code(manager: WeakEntity<Manager>, account: Option<Uuid>, reque
         });
     }
     let executor = cx.background_executor().clone();
-    let mut run = Run { manager: manager.clone(), view: view.clone(), host: host.clone(), account, user_id, stop, deadline: started + request.timeout, executor, progress, last: String::new(), key: None };
+    let mut run = Run { manager: manager.clone(), view: view.clone(), host: host.clone(), account, user_id, stop, deadline: started + request.timeout, executor, progress, last: String::new(), key: None, started: chrono::Utc::now() };
     let result = run.run(request, cx).await;
     let outcome = match result {
         Ok(r) => r,
