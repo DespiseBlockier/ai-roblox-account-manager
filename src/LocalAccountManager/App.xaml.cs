@@ -42,6 +42,7 @@ public partial class App : Application
             MainWindow = window;
             ShutdownMode = ShutdownMode.OnMainWindowClose;
             window.Show();
+            TempCleanup.Start();
         }
         catch (Exception ex)
         {
