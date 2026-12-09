@@ -12,7 +12,6 @@ mod updater;
 
 use std::path::PathBuf;
 
-use gpui_kit::*;
 use ram_core::launch_options::{LaunchOptions, USAGE};
 use ram_core::models::AppState;
 use ram_core::vault::Vault;

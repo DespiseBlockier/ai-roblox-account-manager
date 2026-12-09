@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ram-core", "crates/ram-app"]
+members = ["crates/ram-core", "crates/ram-app", "crates/ram-release"]
 
 [workspace.package]
 version = "2.0.0"

@@ -232,7 +232,7 @@ pub fn hwnd_of(window: &gpui_kit::Window) -> Option<isize> {
     use raw_window_handle::HasWindowHandle;
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         #[cfg(windows)]
-        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        raw_window_handle::RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
         _ => None,
     }
 }
