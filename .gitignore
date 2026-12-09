@@ -58,3 +58,6 @@ gmail-client*.json
 gmail-tokens*.json
 *.eml
 *.msg
+
+# Rust port
+rust/target/
