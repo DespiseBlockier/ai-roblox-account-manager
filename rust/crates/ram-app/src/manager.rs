@@ -56,6 +56,7 @@ pub struct Manager {
 impl Manager {
     pub fn new(vault: Vault, mut state: AppState) -> Self {
         let removed = state.remove_legacy_placeholders();
+        let empty = state.accounts.is_empty();
         let mut manager = Self {
             vault,
             state,
@@ -74,7 +75,7 @@ impl Manager {
             code_window: None,
             code_stop: None,
             closing: false,
-            status: "Ready. Add an account to begin.".into(),
+            status: if empty { "Ready. Add an account to begin.".into() } else { "Ready.".into() },
             gmail_http: ram_core::gmail::http_client(),
             gmail_tokens: Default::default(),
         };

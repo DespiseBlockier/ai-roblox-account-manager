@@ -43,7 +43,7 @@ pub fn row() -> Div {
 }
 
 pub fn page() -> Div {
-    v_flex().size_full().bg(c(theme::BG)).text_color(c(theme::TEXT)).p_5().gap_3()
+    v_flex().size_full().overflow_hidden().bg(c(theme::BG)).text_color(c(theme::TEXT)).p_5().gap_3()
 }
 
 pub fn window_options(title: &str, width: f32, height: f32, cx: &App) -> WindowOptions {

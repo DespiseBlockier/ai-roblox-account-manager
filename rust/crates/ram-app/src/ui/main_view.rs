@@ -1078,6 +1078,8 @@ impl MainView {
         v_flex()
             .flex_1()
             .min_w_0()
+            .h_full()
+            .min_h_0()
             .gap_2()
             .child(
                 h_flex()
