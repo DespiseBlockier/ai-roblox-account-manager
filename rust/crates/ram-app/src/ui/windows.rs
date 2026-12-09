@@ -400,6 +400,7 @@ impl Servers {
                         v.cursor = None;
                     }
                     Ok(Found::Elsewhere(m)) | Ok(Found::NotFound(m)) => v.status = m.into(),
+                    Err(Error::Canceled) => v.status = "Player search stopped.".into(),
                     Err(e) => v.status = e.friendly().into(),
                 }
                 cx.notify();
@@ -428,14 +429,16 @@ async fn patient<T: Send + 'static>(
     what: &str,
     call: impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send>>,
 ) -> Result<T> {
-    let mut wait = 3;
+    let mut wait = 4;
     loop {
         match rt::run(call()).await {
-            Err(e) if e.status() == Some(429) && wait <= 48 => {
-                if !progress(this, cx, format!("Roblox is rate limiting {what}. Waiting {wait} seconds…")) {
-                    return Err(Error::Canceled);
+            Err(e) if e.status() == Some(429) && wait <= 64 => {
+                for left in (1..=wait).rev() {
+                    if !progress(this, cx, format!("{what} · Roblox is rate limiting, continuing in {left}s")) {
+                        return Err(Error::Canceled);
+                    }
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
                 }
-                cx.background_executor().timer(Duration::from_secs(wait)).await;
                 wait *= 2;
             }
             other => return other,
@@ -454,7 +457,7 @@ async fn search_player(
 ) -> Result<Found> {
     let a = api.clone();
     let n = name.clone();
-    let Some((user_id, name)) = patient(this, cx, "username lookups", move || {
+    let Some((user_id, name)) = patient(this, cx, "Looking up the username", move || {
         let (a, n) = (a.clone(), n.clone());
         Box::pin(async move { a.user_by_name(&n).await })
     })
@@ -464,9 +467,11 @@ async fn search_player(
     };
 
     // 1. Presence, as the selected account is allowed to see it.
+    let mut session: Option<String> = None;
     if let Some(id) = account {
         progress(this, cx, format!("Checking where @{name} is…"));
         if let Ok(cookie) = manager::read_cookie_for_check(&manager, id, cx).await {
+            session = Some(cookie.clone());
             let a = api.clone();
             if let Ok(Some(p)) = rt::run(async move { a.presence(&cookie, user_id).await }).await {
                 let here = p.place_id == Some(place) || p.root_place_id == Some(place);
@@ -487,7 +492,7 @@ async fn search_player(
     let mut target = None;
     for _ in 0..4 {
         let a = api.clone();
-        if let Some(url) = patient(this, cx, "avatar requests", move || {
+        if let Some(url) = patient(this, cx, "Loading the player's avatar", move || {
             let a = a.clone();
             Box::pin(async move { a.headshot(user_id).await })
         })
@@ -504,6 +509,7 @@ async fn search_player(
 
     let mut seen: std::collections::HashSet<String> = Default::default();
     let (mut pages, mut servers_seen, mut players) = (0usize, 0usize, 0usize);
+    let (mut occupied, mut tokens_listed) = (0usize, 0usize);
     for pass in 1..=3 {
         let mut cursor: Option<String> = None;
         let mut new_in_pass = 0;
@@ -511,15 +517,35 @@ async fn search_player(
             if !progress(this, cx, format!("Searching for @{name} · pass {pass} · {pages} pages · {servers_seen} servers · {players} players checked")) {
                 return Ok(Found::NotFound("Player search stopped.".into()));
             }
-            let (a, c) = (api.clone(), cursor.clone());
-            let page = patient(this, cx, "the server list", move || {
-                let (a, c) = (a.clone(), c.clone());
-                Box::pin(async move { a.server_page(place, c.as_deref(), false, false).await })
+            let (a, c, k) = (api.clone(), cursor.clone(), session.clone());
+            let label = format!("Searching for @{name} · pass {pass} · {pages} pages · {servers_seen} servers · {players} players checked");
+            let page = match patient(this, cx, &label, move || {
+                let (a, c, k) = (a.clone(), c.clone(), k.clone());
+                Box::pin(async move { a.server_page(place, c.as_deref(), false, false, k.as_deref()).await })
             })
-            .await?;
+            .await
+            {
+                // A session Roblox no longer accepts (expired, banned) falls back to anonymous requests.
+                Err(Error::Api { status: 401 | 403, .. }) if session.is_some() => {
+                    session = None;
+                    continue;
+                }
+                Err(Error::Canceled) => return Ok(Found::NotFound("Player search stopped.".into())),
+                other => other?,
+            };
             pages += 1;
             if pass == 1 {
                 servers_seen += page.servers.len();
+                occupied += page.servers.iter().filter(|s| s.playing > 0).count();
+                tokens_listed += page.servers.iter().map(|s| s.player_tokens.len()).sum::<usize>();
+                // Roblox can stop listing who is in each server; without tokens the sweep can't work.
+                if pages >= 2 && occupied > 0 && tokens_listed == 0 {
+                    return Ok(Found::NotFound(if session.is_some() {
+                        format!("Roblox didn't list any players in {servers_seen} servers for this account, so @{name} can't be searched this way. Presence didn't show their server either.")
+                    } else {
+                        format!("Roblox doesn't list who is in each server to signed-out requests. Select an account with a working (not banned) session and search again for @{name}.")
+                    }));
+                }
             }
             let mut owner = std::collections::HashMap::new();
             let mut fresh = Vec::new();
@@ -534,7 +560,8 @@ async fn search_player(
             new_in_pass += fresh.len();
             for chunk in fresh.chunks(100) {
                 let (a, batch) = (api.clone(), chunk.to_vec());
-                let images = patient(this, cx, "avatar requests", move || {
+                let label = format!("Searching for @{name} · pass {pass} · {pages} pages · {servers_seen} servers · {players} players checked");
+                let images = patient(this, cx, &label, move || {
                     let (a, chunk) = (a.clone(), batch.clone());
                     Box::pin(async move { a.token_headshots(&chunk).await })
                 })

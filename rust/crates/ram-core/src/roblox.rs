@@ -241,11 +241,12 @@ impl RobloxApi {
     }
 
     pub async fn servers(&self, place: i64, cursor: Option<&str>, smallest: bool) -> Result<ServerPage> {
-        self.server_page(place, cursor, smallest, true).await
+        self.server_page(place, cursor, smallest, true, None).await
     }
 
     /// One page of public servers. Full servers are included when `exclude_full` is false.
-    pub async fn server_page(&self, place: i64, cursor: Option<&str>, smallest: bool, exclude_full: bool) -> Result<ServerPage> {
+    /// A signed-in cookie gets Roblox's higher per-account rate limit instead of the shared anonymous one.
+    pub async fn server_page(&self, place: i64, cursor: Option<&str>, smallest: bool, exclude_full: bool, cookie: Option<&str>) -> Result<ServerPage> {
         if place <= 0 || cursor.is_some_and(|c| c.len() > 2048) {
             return Err(Error::user("Invalid server query."));
         }
@@ -256,7 +257,7 @@ impl RobloxApi {
         if let Some(c) = cursor.filter(|c| !c.is_empty()) {
             url += &format!("&cursor={}", target::escape_data(c));
         }
-        let v = json(self.send(Method::GET, &url, None, None).await?).await?;
+        let v = json(self.send(Method::GET, &url, cookie, None).await?).await?;
         let mut servers = Vec::new();
         for item in v.get("data").and_then(Value::as_array).into_iter().flatten() {
             let id = target::validate_job(item.get("id").and_then(Value::as_str).unwrap_or(""))?;
