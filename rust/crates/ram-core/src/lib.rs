@@ -2,6 +2,7 @@
 //! Everything here is platform-independent except `platform` (Windows only).
 
 pub mod bulk_edit;
+pub mod code;
 pub mod email;
 pub mod error;
 pub mod game_access;

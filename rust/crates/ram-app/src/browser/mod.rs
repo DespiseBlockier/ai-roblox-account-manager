@@ -4,6 +4,9 @@
 #[cfg_attr(windows, path = "host_windows.rs")]
 #[cfg_attr(not(windows), path = "host_stub.rs")]
 mod host;
+mod code;
+
+pub use code::run_code;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -26,6 +29,7 @@ use crate::manager::Manager;
 use crate::theme::{self, c};
 use crate::{platform, rt};
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum HostEvent {
     Status(String),
     Source(String),
@@ -119,6 +123,8 @@ pub struct BrowserView {
     navigation_id: u64,
     checking: bool,
     login: LoginState,
+    code_nav: Option<(Option<u64>, oneshot::Sender<bool>)>,
+    pub code_running: bool,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     _tasks: Vec<Task<()>>,
 }
@@ -169,6 +175,8 @@ impl BrowserView {
             navigation_id: 0,
             checking: false,
             login: LoginState::default(),
+            code_nav: None,
+            code_running: false,
             bounds: Rc::new(Cell::new(None)),
             _tasks: vec![create, events],
         };
@@ -233,8 +241,16 @@ impl BrowserView {
                 self.address = display_address(&s).into();
                 cx.notify();
             }
-            HostEvent::NavigationStarting(id) => self.navigation_id = id,
+            HostEvent::NavigationStarting(id) => {
+                self.navigation_id = id;
+                if let Some((pending @ None, _)) = &mut self.code_nav {
+                    *pending = Some(id);
+                }
+            }
             HostEvent::NavigationCompleted { success, id } => {
+                if self.code_nav.as_ref().is_some_and(|(pending, _)| *pending == Some(id)) {
+                    let _ = self.code_nav.take().unwrap().1.send(success);
+                }
                 if !success {
                     return;
                 }

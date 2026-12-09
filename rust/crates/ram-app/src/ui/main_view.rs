@@ -25,12 +25,26 @@ use crate::{browser, player, rt};
 
 const ALL_GROUPS: &str = "All groups";
 
-pub fn open(vault: ram_core::vault::Vault, state: ram_core::models::AppState, cx: &mut App) {
+/// Opens the main window; `replaces` (the unlock window) closes once it exists, so the app never
+/// has zero windows in between.
+pub fn open(vault: ram_core::vault::Vault, state: ram_core::models::AppState, replaces: Option<AnyWindowHandle>, cx: &mut App) {
     let manager = cx.new(|_| Manager::new(vault, state));
     let options = kit::window_options("Roblox Account Manager", 1280., 800., cx);
     let mut options = options;
     options.window_min_size = Some(size(px(1040.), px(640.)));
-    gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| MainView::new(manager, window, cx))).detach_and_log_err(cx);
+    let task = gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| MainView::new(manager, window, cx)));
+    cx.spawn(async move |cx| {
+        let opened = task.await.is_ok();
+        let _ = cx.update(|cx| {
+            if let Some(previous) = replaces {
+                let _ = previous.update(cx, |_, w, _| w.remove_window());
+            }
+            if !opened {
+                cx.quit();
+            }
+        });
+    })
+    .detach();
 }
 
 pub struct MainView {
@@ -1224,7 +1238,7 @@ impl MainView {
             .flex_1()
             .child(kit::text(owner))
             .child(kit::muted(hint))
-            .child(div().flex_1().min_h(px(240.)).child(Textarea::new(&self.notes).h_full().disabled(self.note_account.is_none())))
+            .child(div().child(Textarea::new(&self.notes).h(px(360.)).disabled(self.note_account.is_none())))
             .child(Button::new("save-notes").primary().label("Save notes").disabled(self.note_drafts.is_empty()).on_click(cx.listener(|this, _, _, cx| this.save_notes(cx))))
     }
 

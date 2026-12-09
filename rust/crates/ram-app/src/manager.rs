@@ -45,6 +45,8 @@ pub struct Manager {
     pub checking_sessions: bool,
     pub login_running: bool,
     pub code_running: bool,
+    pub code_window: Option<AnyWindowHandle>,
+    pub code_stop: Option<std::rc::Rc<std::cell::Cell<bool>>>,
     pub closing: bool,
     pub status: SharedString,
 }
@@ -67,6 +69,8 @@ impl Manager {
             checking_sessions: false,
             login_running: false,
             code_running: false,
+            code_window: None,
+            code_stop: None,
             closing: false,
             status: "Ready. Add an account to begin.".into(),
         };
@@ -152,6 +156,12 @@ impl Manager {
         self.closing = true;
         if let Some(cancel) = &self.live_install {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(stop) = &self.code_stop {
+            stop.set(true);
+        }
+        if let Some(window) = self.code_window.take() {
+            let _ = window.update(cx, |_, w, _| w.remove_window());
         }
         let _ = self.save();
         self.browsers.close_all(cx);

@@ -115,9 +115,9 @@ fn main() {
         // The data-folder mutex lives for the whole process.
         std::mem::forget(instance);
         match state {
-            Some(state) => ui::main_view::open(vault, state, cx),
+            Some(state) => ui::main_view::open(vault, state, None, cx),
             None => {
-                let on_unlocked: ui::unlock::OnUnlocked = Box::new(|vault, state, _window, cx| ui::main_view::open(vault, state, cx));
+                let on_unlocked: ui::unlock::OnUnlocked = Box::new(|vault, state, window, cx| ui::main_view::open(vault, state, Some(window.window_handle().into()), cx));
                 kit::open::<ui::unlock::UnlockView>(APP_TITLE, 520., 560., cx, move |window, cx| {
                     ui::unlock::UnlockView::new(vault, feedback, on_unlocked, window, cx)
                 });

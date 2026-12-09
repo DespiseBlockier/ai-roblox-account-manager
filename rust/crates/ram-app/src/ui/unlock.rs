@@ -6,7 +6,6 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ram_core::models::AppState;
 use ram_core::vault::Vault;
@@ -160,9 +159,9 @@ impl UnlockView {
                     Ok((vault, Ok(state))) => {
                         this.clear(window, cx);
                         if let Some(done) = this.on_unlocked.take() {
+                            // The main window closes this one once it has opened.
                             done(vault, state, window, cx);
                         }
-                        window.remove_window();
                     }
                     Ok((vault, Err(e))) => {
                         this.second_factor_pending = vault.has_pending_second_factor();

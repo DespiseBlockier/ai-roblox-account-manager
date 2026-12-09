@@ -4,6 +4,7 @@ description = "Platform-independent core of the Roblox account manager: vault, T
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 serde.workspace = true
