@@ -57,6 +57,8 @@ pub fn is_api_url(url: &Url) -> bool {
         || h == "accountsettings.roblox.com" && no_query && (path == "/v1/email" || path == "/v1/email/verify")
         || h == "apis.roblox.com" && path == "/user-settings-api/v1/account-insights/age-group" && no_query
         || h == "inventory.roblox.com" && no_query && no_fragment && OWNED_PATH.is_match(path)
+        || h == "presence.roblox.com" && path == "/v1/presence/users" && no_query && no_fragment
+        || h == "thumbnails.roblox.com" && no_fragment && (path == "/v1/batch" && no_query || path == "/v1/users/avatar-headshot")
 }
 
 pub fn is_player_launch_uri(uri: &str) -> bool {

@@ -217,7 +217,7 @@ async fn read_cookie(this: &WeakEntity<Manager>, id: Uuid, cx: &mut AsyncApp) ->
     Ok(cookie)
 }
 
-async fn read_cookie_for_check(this: &WeakEntity<Manager>, id: Uuid, cx: &mut AsyncApp) -> Result<String> {
+pub(crate) async fn read_cookie_for_check(this: &WeakEntity<Manager>, id: Uuid, cx: &mut AsyncApp) -> Result<String> {
     match read_cookie(this, id, cx).await {
         Ok(c) => Ok(c),
         Err(e) => {

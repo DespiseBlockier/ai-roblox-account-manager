@@ -878,7 +878,9 @@ impl MainView {
         };
         let api = self.manager.read(cx).api.clone();
         let me = cx.entity().downgrade();
-        windows::servers(api, place, cx, move |job, window, cx| {
+        let manager = self.manager.downgrade();
+        let account = self.selected.first().copied();
+        windows::servers(api, manager, account, place, cx, move |job, window, cx| {
             let _ = me.update(cx, |v, cx| {
                 v.job.update(cx, |s, cx| s.set_value(job, window, cx));
                 v.status("Server loaded. Click Join server to launch the selected account(s).", cx);

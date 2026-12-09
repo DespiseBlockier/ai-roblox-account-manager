@@ -301,6 +301,11 @@ pub fn bulk_edit(manager: WeakEntity<Manager>, ids: Vec<Uuid>, cx: &mut App) {
 
 struct Servers {
     api: RobloxApi,
+    manager: WeakEntity<Manager>,
+    account: Option<Uuid>,
+    player: Entity<InputState>,
+    searching: bool,
+    stop_search: bool,
     place: i64,
     servers: Vec<GameServer>,
     selected: Option<usize>,
@@ -347,6 +352,215 @@ impl Servers {
     }
 }
 
+/// What the player search found, shown in the server list window.
+enum Found {
+    Presence(String),
+    Avatar(GameServer),
+    Elsewhere(String),
+    NotFound(String),
+}
+
+impl Servers {
+    fn find_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.searching {
+            self.stop_search = true;
+            self.status = "Stopping the player search…".into();
+            cx.notify();
+            return;
+        }
+        if self.busy {
+            return;
+        }
+        let name = self.player.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.status = "Enter the username of the player to find.".into();
+            cx.notify();
+            return;
+        }
+        self.searching = true;
+        self.stop_search = false;
+        self.selected = None;
+        self.status = format!("Looking up {name}…").into();
+        let (api, manager, account, place) = (self.api.clone(), self.manager.clone(), self.account, self.place);
+        cx.spawn_in(window, async move |this, cx| {
+            let found = search_player(api, manager, account, place, name, &this, cx).await;
+            let _ = this.update(cx, |v, cx| {
+                v.searching = false;
+                match found {
+                    Ok(Found::Presence(job)) => {
+                        v.status = "Found through Roblox presence. Select it and click Use selected server.".into();
+                        v.servers = vec![GameServer { id: job, playing: 0, max_players: 0, ping: None, fps: None, player_tokens: Vec::new() }];
+                        v.selected = Some(0);
+                        v.cursor = None;
+                    }
+                    Ok(Found::Avatar(server)) => {
+                        v.status = "Found by matching the player's avatar picture. Anyone with an identical avatar would match too.".into();
+                        v.servers = vec![server];
+                        v.selected = Some(0);
+                        v.cursor = None;
+                    }
+                    Ok(Found::Elsewhere(m)) | Ok(Found::NotFound(m)) => v.status = m.into(),
+                    Err(e) => v.status = e.friendly().into(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+fn progress(this: &WeakEntity<Servers>, cx: &mut AsyncWindowContext, text: String) -> bool {
+    this.update(cx, |v, cx| {
+        if !v.stop_search {
+            v.status = text.into();
+        }
+        cx.notify();
+        !v.stop_search
+    })
+    .unwrap_or(false)
+}
+
+/// Runs a Roblox call, waiting and retrying while Roblox rate limits it.
+async fn patient<T: Send + 'static>(
+    this: &WeakEntity<Servers>,
+    cx: &mut AsyncWindowContext,
+    what: &str,
+    call: impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send>>,
+) -> Result<T> {
+    let mut wait = 3;
+    loop {
+        match rt::run(call()).await {
+            Err(e) if e.status() == Some(429) && wait <= 48 => {
+                if !progress(this, cx, format!("Roblox is rate limiting {what}. Waiting {wait} seconds…")) {
+                    return Err(Error::Canceled);
+                }
+                cx.background_executor().timer(Duration::from_secs(wait)).await;
+                wait *= 2;
+            }
+            other => return other,
+        }
+    }
+}
+
+async fn search_player(
+    api: RobloxApi,
+    manager: WeakEntity<Manager>,
+    account: Option<Uuid>,
+    place: i64,
+    name: String,
+    this: &WeakEntity<Servers>,
+    cx: &mut AsyncWindowContext,
+) -> Result<Found> {
+    let a = api.clone();
+    let n = name.clone();
+    let Some((user_id, name)) = patient(this, cx, "username lookups", move || {
+        let (a, n) = (a.clone(), n.clone());
+        Box::pin(async move { a.user_by_name(&n).await })
+    })
+    .await?
+    else {
+        return Ok(Found::NotFound(format!("No Roblox user is named {name}.")));
+    };
+
+    // 1. Presence, as the selected account is allowed to see it.
+    if let Some(id) = account {
+        progress(this, cx, format!("Checking where @{name} is…"));
+        if let Ok(cookie) = manager::read_cookie_for_check(&manager, id, cx).await {
+            let a = api.clone();
+            if let Ok(Some(p)) = rt::run(async move { a.presence(&cookie, user_id).await }).await {
+                let here = p.place_id == Some(place) || p.root_place_id == Some(place);
+                match (p.kind, &p.game_id) {
+                    (2, Some(job)) if here => return Ok(Found::Presence(job.clone())),
+                    (2, _) if !here && p.place_id.is_some() => {
+                        return Ok(Found::Elsewhere(format!("@{name} is playing a different game ({}, place {}).", if p.location.is_empty() { "unknown" } else { &p.location }, p.place_id.unwrap_or_default())))
+                    }
+                    (1, _) => return Ok(Found::Elsewhere(format!("@{name} is on the Roblox website, not in a game."))),
+                    (3, _) => return Ok(Found::Elsewhere(format!("@{name} is in Roblox Studio, not in a game."))),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 2. Avatar sweep over the public server list.
+    let mut target = None;
+    for _ in 0..4 {
+        let a = api.clone();
+        if let Some(url) = patient(this, cx, "avatar requests", move || {
+            let a = a.clone();
+            Box::pin(async move { a.headshot(user_id).await })
+        })
+        .await?
+        {
+            target = ram_core::roblox::image_key(&url);
+            break;
+        }
+        cx.background_executor().timer(Duration::from_secs(2)).await;
+    }
+    let Some(target) = target else {
+        return Ok(Found::NotFound(format!("Roblox has no avatar picture for @{name} yet, so the servers can't be searched. Try again shortly.")));
+    };
+
+    let mut seen: std::collections::HashSet<String> = Default::default();
+    let (mut pages, mut servers_seen, mut players) = (0usize, 0usize, 0usize);
+    for pass in 1..=3 {
+        let mut cursor: Option<String> = None;
+        let mut new_in_pass = 0;
+        loop {
+            if !progress(this, cx, format!("Searching for @{name} · pass {pass} · {pages} pages · {servers_seen} servers · {players} players checked")) {
+                return Ok(Found::NotFound("Player search stopped.".into()));
+            }
+            let (a, c) = (api.clone(), cursor.clone());
+            let page = patient(this, cx, "the server list", move || {
+                let (a, c) = (a.clone(), c.clone());
+                Box::pin(async move { a.server_page(place, c.as_deref(), false, false).await })
+            })
+            .await?;
+            pages += 1;
+            if pass == 1 {
+                servers_seen += page.servers.len();
+            }
+            let mut owner = std::collections::HashMap::new();
+            let mut fresh = Vec::new();
+            for s in &page.servers {
+                for t in &s.player_tokens {
+                    if seen.insert(t.clone()) {
+                        owner.insert(t.clone(), s.clone());
+                        fresh.push(t.clone());
+                    }
+                }
+            }
+            new_in_pass += fresh.len();
+            for chunk in fresh.chunks(100) {
+                let (a, batch) = (api.clone(), chunk.to_vec());
+                let images = patient(this, cx, "avatar requests", move || {
+                    let (a, chunk) = (a.clone(), batch.clone());
+                    Box::pin(async move { a.token_headshots(&chunk).await })
+                })
+                .await?;
+                players += chunk.len();
+                if let Some((token, _)) = images.iter().find(|(_, url)| ram_core::roblox::image_key(url).as_deref() == Some(target.as_str())) {
+                    if let Some(server) = owner.remove(token) {
+                        return Ok(Found::Avatar(server));
+                    }
+                }
+            }
+            cursor = page.next_cursor.filter(|c| !c.is_empty());
+            if cursor.is_none() || pages >= 1500 {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+        }
+        if new_in_pass == 0 {
+            break;
+        }
+    }
+    Ok(Found::NotFound(format!(
+        "@{name} wasn't found in {servers_seen} public servers ({players} players checked). Roblox lists only some players per server, so they could still be in one; they may also be in a private or reserved server, or not in this game."
+    )))
+}
+
 impl Render for Servers {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = h_flex()
@@ -373,11 +587,18 @@ impl Render for Servers {
                 .child(div().w(px(70.)).child(s.ping.map(|p| p.to_string()).unwrap_or_default()))
                 .child(div().w(px(70.)).child(s.fps.map(|f| format!("{f:.0}")).unwrap_or_default()))
         });
+        let find_label = if self.searching { "Stop search" } else { "Find player" };
         kit::page()
             .child(
                 kit::row()
-                    .child(Button::new("refresh").label("Refresh").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.load(false, window, cx))))
-                    .child(Button::new("next").label("Next page").disabled(self.busy || self.cursor.is_none()).on_click(cx.listener(|this, _, window, cx| this.load(true, window, cx))))
+                    .child(div().w(px(260.)).child(Input::new(&self.player)))
+                    .child(Button::new("find").label(find_label).disabled(self.busy || self.searching && self.stop_search).on_click(cx.listener(|this, _, window, cx| this.find_player(window, cx))))
+                    .child(kit::muted(if self.account.is_some() { "Uses the selected account to check presence first." } else { "Select an account first to also check presence." })),
+            )
+            .child(
+                kit::row()
+                    .child(Button::new("refresh").label("Refresh").disabled(self.busy || self.searching).on_click(cx.listener(|this, _, window, cx| this.load(false, window, cx))))
+                    .child(Button::new("next").label("Next page").disabled(self.busy || self.searching || self.cursor.is_none()).on_click(cx.listener(|this, _, window, cx| this.load(true, window, cx))))
                     .child(Checkbox::new("smallest").label("Smallest servers first").checked(self.smallest).on_click(cx.listener(|this, v: &bool, _, cx| {
                         this.smallest = *v;
                         this.cursor = None;
@@ -398,9 +619,14 @@ impl Render for Servers {
     }
 }
 
-pub fn servers(api: RobloxApi, place: i64, cx: &mut App, on_select: impl FnOnce(String, &mut Window, &mut App) + 'static) {
-    kit::open(&format!("Public servers · Place {place}"), 800., 560., cx, move |_, _| Servers {
+pub fn servers(api: RobloxApi, manager: WeakEntity<Manager>, account: Option<Uuid>, place: i64, cx: &mut App, on_select: impl FnOnce(String, &mut Window, &mut App) + 'static) {
+    kit::open(&format!("Public servers · Place {place}"), 860., 600., cx, move |window, cx| Servers {
         api,
+        manager,
+        account,
+        player: cx.new(|cx| InputState::new(window, cx).placeholder("Player username")),
+        searching: false,
+        stop_search: false,
         place,
         servers: Vec::new(),
         selected: None,

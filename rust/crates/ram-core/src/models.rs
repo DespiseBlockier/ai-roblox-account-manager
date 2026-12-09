@@ -375,6 +375,8 @@ pub struct GameServer {
     pub max_players: i32,
     pub ping: Option<i32>,
     pub fps: Option<f64>,
+    /// Opaque per-player tokens Roblox lists for the server (used only for avatar matching).
+    pub player_tokens: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
