@@ -1547,7 +1547,7 @@ async fn try_automatic_update(view: WeakEntity<MainView>, m: WeakEntity<Manager>
     let next = m
         .update(cx, |m, cx| {
             let update = m.update.available.clone()?;
-            if !m.state.settings.automatic_updates || m.update.paused || m.update.checking || m.closing {
+            if !m.state.settings.automatic_updates || m.update.paused || m.update.checking || m.update.installing || m.closing {
                 return None;
             }
             let blocker = m.restart_blocker().or_else(|| m.busy.then(|| "the current action to finish".to_string()));
