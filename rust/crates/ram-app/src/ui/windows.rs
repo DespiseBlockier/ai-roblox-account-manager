@@ -1241,7 +1241,9 @@ pub fn about(cx: &mut App) {
 
 struct UpdateReview {
     update: SignedUpdate,
-    on_install: Option<Box<dyn FnOnce(&mut Window, &mut App)>>,
+    /// Starts the install. It gets no window: the review window closes first, so work tied to it
+    /// would lose its window before the app can restart.
+    on_install: Option<Box<dyn FnOnce(&mut App)>>,
 }
 
 impl Render for UpdateReview {
@@ -1257,13 +1259,13 @@ impl Render for UpdateReview {
             .child(footer().child(close_button()).child(Button::new("install").primary().label("Install update & restart").on_click(cx.listener(|this, _, window, cx| {
                 if let Some(f) = this.on_install.take() {
                     window.remove_window();
-                    f(window, cx);
+                    f(cx);
                 }
             }))))
     }
 }
 
-pub fn update_review(update: SignedUpdate, cx: &mut App, on_install: impl FnOnce(&mut Window, &mut App) + 'static) {
+pub fn update_review(update: SignedUpdate, cx: &mut App, on_install: impl FnOnce(&mut App) + 'static) {
     let title = format!("What's new · Version {}", update.manifest.version);
     kit::open(&title, 800., 680., cx, move |_, _| UpdateReview { update, on_install: Some(Box::new(on_install)) });
 }

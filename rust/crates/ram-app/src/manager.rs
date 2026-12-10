@@ -106,9 +106,23 @@ impl Manager {
         }
     }
 
-    /// True when no work would be interrupted by closing (used for automatic updates).
-    pub fn can_restart(&self) -> bool {
-        !self.closing && !self.checking_sessions && !self.login_running && self.enrollment.current.is_none() && !self.code_running && self.browsers.count() == 0
+    /// Work that closing the app would interrupt, in words for the update status line
+    /// (used for automatic updates). `busy` is left out: an install sets it for itself.
+    pub fn restart_blocker(&self) -> Option<String> {
+        let browsers = self.browsers.count();
+        if self.closing {
+            Some("the app to close".into())
+        } else if self.login_running || self.enrollment.current.is_some() {
+            Some("the sign-in queue to finish".into())
+        } else if self.code_running {
+            Some("the browser code run to finish".into())
+        } else if browsers > 0 {
+            Some(if browsers == 1 { "the open account browser to close".into() } else { format!("{browsers} open account browsers to close") })
+        } else if self.checking_sessions {
+            Some("the account status check to finish".into())
+        } else {
+            None
+        }
     }
 
     /// Commits a verified identity for a saved or staged account (MainWindow.Connected).

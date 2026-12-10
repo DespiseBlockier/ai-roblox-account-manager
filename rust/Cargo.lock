@@ -5715,7 +5715,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "ram-app"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5749,7 +5749,7 @@ dependencies = [
 
 [[package]]
 name = "ram-core"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -5778,7 +5778,7 @@ dependencies = [
 
 [[package]]
 name = "ram-release"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "hex",
  "p256",
