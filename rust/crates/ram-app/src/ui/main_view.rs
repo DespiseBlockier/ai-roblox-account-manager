@@ -931,6 +931,9 @@ impl MainView {
             return;
         }
         let me = cx.entity().downgrade();
+        // The install must run in the main window: the review window closes when Install is
+        // clicked, and a task tied to a closed window can no longer shut the app down to restart.
+        let main = window.window_handle();
         match available {
             None => {
                 let task = cx.spawn_in(window, async move |this, cx| {
@@ -940,8 +943,10 @@ impl MainView {
                 });
                 self._tasks.push(task);
             }
-            Some(update) => windows::update_review(update.clone(), cx, move |window, cx| {
-                let _ = me.update(cx, |v, cx| v.install_update(update, false, window, cx));
+            Some(update) => windows::update_review(update.clone(), cx, move |cx| {
+                let _ = main.update(cx, |_, window, cx| {
+                    let _ = me.update(cx, |v, cx| v.install_update(update, false, window, cx));
+                });
             }),
         }
     }
@@ -1545,8 +1550,9 @@ async fn try_automatic_update(view: WeakEntity<MainView>, m: WeakEntity<Manager>
             if !m.state.settings.automatic_updates || m.update.paused || m.update.checking || m.closing {
                 return None;
             }
-            if m.busy || !m.can_restart() {
-                m.update.status = format!("Version {} ready. Automatic install is waiting for current work to finish.", update.manifest.version).into();
+            let blocker = m.restart_blocker().or_else(|| m.busy.then(|| "the current action to finish".to_string()));
+            if let Some(blocker) = blocker {
+                m.update.status = waiting_status(&update.manifest.version, &blocker).into();
                 cx.notify();
                 return None;
             }
@@ -1559,9 +1565,14 @@ async fn try_automatic_update(view: WeakEntity<MainView>, m: WeakEntity<Manager>
     }
 }
 
+fn waiting_status(version: &str, blocker: &str) -> String {
+    format!("Version {version} ready. Automatic install is waiting for {blocker}. Use View update to install now.")
+}
+
 /// Downloads and verifies the release, hands the vault key to the helper, then closes so the
 /// helper can replace the EXE and restart the app (InstallUpdateAsync).
 async fn install_update(_view: WeakEntity<MainView>, m: WeakEntity<Manager>, update: ram_core::update::SignedUpdate, automatic: bool, cx: &mut AsyncWindowContext) -> Result<()> {
+    let version = update.manifest.version.clone();
     let result: Result<bool> = async {
         let client = m
             .update(cx, |m, cx| {
@@ -1590,13 +1601,15 @@ async fn install_update(_view: WeakEntity<MainView>, m: WeakEntity<Manager>, upd
         let (u2, r2) = (update.clone(), root.clone());
         let folder = rt::run(async move { client.prepare(&u2, &r2, move |p| { let _ = tx.unbounded_send(p); }).await }).await?;
         drop(progress);
-        let can = m.read_with(cx, |m, _| m.can_restart()).unwrap_or(false);
-        if automatic && !can {
-            let _ = m.update(cx, |m, cx| {
-                m.update.status = "Automatic install is waiting for current work to finish.".into();
-                cx.notify();
-            });
-            return Ok(false);
+        if automatic {
+            let blocker = m.read_with(cx, |m, _| m.restart_blocker()).unwrap_or_else(|_| Some("the app to close".into()));
+            if let Some(blocker) = blocker {
+                let _ = m.update(cx, |m, cx| {
+                    m.update.status = waiting_status(&version, &blocker).into();
+                    cx.notify();
+                });
+                return Ok(false);
+            }
         }
         let _ = m.update(cx, |m, cx| {
             m.update.status = "Preparing update and restart…".into();
@@ -1619,14 +1632,21 @@ async fn install_update(_view: WeakEntity<MainView>, m: WeakEntity<Manager>, upd
                 return Err(e);
             }
         };
-        // The helper is waiting for this process to exit before replacing files.
-        let closed = cx.update(|_, cx| {
-            let _ = m.update(cx, |m, cx| m.shutdown(cx));
+        // The helper is waiting for this process to exit before replacing files. This goes through
+        // the manager rather than `cx.update`, which needs this task's window to still be open.
+        let closed = m.update(cx, |m, cx| {
+            m.shutdown(cx);
             cx.quit();
         });
         if closed.is_err() {
             let _ = helper.kill();
+            #[cfg(windows)]
+            if let Some(t) = &token {
+                ram_core::platform::delete_update_token(&root, t);
+            }
+            return Err(Error::user("The app could not close to install the update. Try again."));
         }
+        let _ = token;
         Ok(true)
     }
     .await;
@@ -1635,6 +1655,8 @@ async fn install_update(_view: WeakEntity<MainView>, m: WeakEntity<Manager>, upd
         if result.is_err() && automatic {
             m.update.paused = true;
             m.update.status = "Automatic update failed and is paused. Use View update to retry.".into();
+        } else if result.is_err() {
+            m.update.status = format!("Version {version} was not installed. Use View update to try again.").into();
         }
         cx.notify();
     });
